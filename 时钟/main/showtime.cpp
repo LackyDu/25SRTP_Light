@@ -1,0 +1,168 @@
+#include "showtime.h"
+#include <WiFi.h>
+#include <time.h>
+#include "OLED.h"
+
+bool isTimeSynced = false;
+unsigned long lastUpdate = 0;
+
+// 闹钟相关变量
+time_t nextAlarmTimestamp = 0;
+bool alarmTriggered = false;
+
+// 根据你项目里实际的闹钟变量来决定是否在别处定义
+int alarm_hour   = 7;
+int alarm_minute = 0;
+int alarm_second = 0;
+
+// 时区：东八区
+static const long gmtOffset_sec     = 8 * 3600;
+static const int  daylightOffset_sec = 0;
+
+//-------------------- WiFi --------------------//
+void WiFi_Init(const char* ssid, const char* password) {
+  WiFi.begin(ssid, password);
+  unsigned long startMillis = millis();
+
+  Serial.println("开始连接 WiFi...");
+
+  while (WiFi.status() != WL_CONNECTED) {
+    if (millis() - startMillis > 10000) {  // 超过10秒就不再等待
+      Serial.println("WiFi连接超时");
+      break;
+    }
+    delay(500);
+    Serial.print(".");
+  }
+
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.println("\nWiFi连接成功");
+    Serial.print("IP地址: ");
+    Serial.println(WiFi.localIP());
+  } else {
+    Serial.println("WiFi连接失败");
+  }
+}
+
+//-------------------- 时间同步（使用 ESP32 自带 SNTP） --------------------//
+void TimeClient_Init() {
+  if (WiFi.status() != WL_CONNECTED) {
+    Serial.println("TimeClient_Init: WiFi 未连接，无法同步时间");
+    isTimeSynced = false;
+    return;
+  }
+
+  // 可以配置多个 NTP 服务器，任一可用即可
+  configTime(
+    gmtOffset_sec,
+    daylightOffset_sec,
+    "ntp.aliyun.com",
+    "cn.pool.ntp.org",
+    "time1.google.com"
+  );
+
+  Serial.println("开始通过 NTP 同步时间...");
+
+  struct tm timeinfo;
+  unsigned long start = millis();
+  isTimeSynced = false;
+
+  // 最多等 15 秒
+  while (!getLocalTime(&timeinfo)) {
+    if (millis() - start > 15000) {
+      Serial.println("NTP 同步超时，获取本地时间失败");
+      isTimeSynced = false;
+      return;
+    }
+    Serial.println("等待 NTP 服务器响应...");
+    delay(500);
+  }
+
+  // 同步成功
+  isTimeSynced = true;
+  Serial.printf("NTP 同步成功: %04d-%02d-%02d %02d:%02d:%02d\n",
+                timeinfo.tm_year + 1900,
+                timeinfo.tm_mon + 1,
+                timeinfo.tm_mday,
+                timeinfo.tm_hour,
+                timeinfo.tm_min,
+                timeinfo.tm_sec);
+}
+
+// 可选：比如每 1 小时重新同步一次
+void TimeUpdate() {
+  if (!isTimeSynced) return;
+  if (WiFi.status() != WL_CONNECTED) return;
+
+  // 每 1 小时重同步一次
+  if (millis() - lastUpdate > 3600000UL) {
+    Serial.println("一小时已过，重新进行 NTP 同步...");
+    TimeClient_Init();
+    lastUpdate = millis();
+  }
+}
+
+//-------------------- 显示当前时间 --------------------//
+void ShowCurrentTime() {
+  time_t now;
+  struct tm timeinfo;
+  time(&now);
+
+  // 如果系统时间还没同步好，timeinfo 里就是 1970 年
+  localtime_r(&now, &timeinfo);
+
+  My_TimeTypedef mytime;
+  mytime.year   = timeinfo.tm_year + 1900;
+  mytime.month  = timeinfo.tm_mon + 1;
+  mytime.date   = timeinfo.tm_mday;
+  mytime.hour   = timeinfo.tm_hour;
+  mytime.minute = timeinfo.tm_min;
+  mytime.second = timeinfo.tm_sec;
+
+  // OLED 显示
+  OLED_Printf(0, 16, OLED_8X16, "   %04d-%02d-%02d   ",
+              mytime.year, mytime.month, mytime.date);
+  OLED_Printf(0, 32, OLED_8X16, "    %02d:%02d:%02d    ",
+              mytime.hour, mytime.minute, mytime.second);
+  OLED_Update();
+}
+
+//-------------------- 闹钟相关 --------------------//
+void SetNextAlarm() {
+  time_t now;
+  time(&now);
+  struct tm* currentTime = localtime(&now);
+
+  struct tm alarmTime = *currentTime;
+  alarmTime.tm_hour = alarm_hour;
+  alarmTime.tm_min  = alarm_minute;
+  alarmTime.tm_sec  = alarm_second;
+
+  nextAlarmTimestamp = mktime(&alarmTime);
+
+  if (nextAlarmTimestamp <= now) {
+    nextAlarmTimestamp += 86400;  // 加一天
+  }
+
+  alarmTriggered = false;
+}
+
+void TriggerAlarm() {
+  pinMode(40, OUTPUT);
+  for (int i = 0; i < 5; i++) {
+    digitalWrite(40, HIGH);
+    delay(500);
+    digitalWrite(40, LOW);
+    delay(500);
+  }
+}
+
+void CheckAlarm() {
+  time_t now;
+  time(&now);
+
+  if (now >= nextAlarmTimestamp && !alarmTriggered) {
+    alarmTriggered = true;
+    TriggerAlarm();
+  }
+}
